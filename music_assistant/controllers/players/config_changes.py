@@ -179,6 +179,18 @@ class ConfigChangesMixin(_PlayerControllerBase):
             )
             return
         self.logger.info("Restarting playback of Player %s after DSP change", player_id)
+        owner = self._audio_source_owner(player)
+        if (session := self.get_audio_source_session(owner.player_id)) and session.source_uri:
+            # a live source is selected again, which starts a new stream with the new DSP while
+            # the source plays on. A stop would end the stream, which its plugin takes as the
+            # player being done with it: Spotify Connect, for one, then releases its session
+            self.mass.call_later(
+                0,
+                self._reselect_source_after_dsp_change,
+                owner.player_id,
+                session.source_uri,
+            )
+            return
         # if the player is not using a queue, we need to stop and start playback, which is
         # no command that starts a group
         with self.without_member_power_on():
@@ -267,6 +279,24 @@ class ConfigChangesMixin(_PlayerControllerBase):
             self.mass.create_task(
                 self.mass.players.on_player_dsp_change(player.player_id, after_group_change=True)
             )
+
+    async def _reselect_source_after_dsp_change(self, player_id: str, source_uri: str) -> None:
+        """
+        Select a live source again to apply a DSP change, unless it ended or paused meanwhile.
+
+        :param player_id: The player that owns the source's session.
+        :param source_uri: The uri of the source that was playing.
+        """
+        async with self.get_group_and_player_lock(player_id):
+            session = self.get_audio_source_session(player_id)
+            if session is None or session.source_uri != source_uri or session.paused:
+                self.logger.debug(
+                    "Not restarting %s after DSP change: source %s no longer plays",
+                    player_id,
+                    source_uri,
+                )
+                return
+            await self._handle_select_source(player_id, source_uri)
 
     async def _resume_queue_after_dsp_change(self, queue_id: str) -> None:
         """Resume a queue to apply a DSP change, unless it was emptied while waiting for the lock."""

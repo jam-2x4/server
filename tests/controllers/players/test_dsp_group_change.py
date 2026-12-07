@@ -16,6 +16,11 @@ from tests.common import scheduled_call
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
+    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+
+
+SOURCE_URI = "x://audio_source/main"
+
 
 @pytest.fixture
 def mock_mass() -> Iterator[MagicMock]:
@@ -65,6 +70,13 @@ def _controller(mock_mass: MagicMock, *players: MagicMock) -> PlayerController:
 def _stop_and_play(controller: PlayerController) -> tuple[AsyncMock, AsyncMock]:
     """Return the mocked stop and play commands of a controller built by ``_controller``."""
     return cast("AsyncMock", controller.cmd_stop), cast("AsyncMock", controller.cmd_play)
+
+
+def _live_session(controller: PlayerController, player_id: str, source_uri: str) -> None:
+    """Give a player a live audio source session that plays the given source."""
+    controller._source_sessions[player_id] = cast(
+        "AudioSourceSession", SimpleNamespace(source_uri=source_uri, paused=False)
+    )
 
 
 class TestDspChangeRestart:
@@ -168,6 +180,64 @@ class TestDspChangeRestart:
         stop, play = _stop_and_play(controller)
         stop.assert_awaited_once_with("player_1")
         play.assert_awaited_once_with("player_1")
+
+    async def test_reselects_a_live_audio_source(self, mock_mass: MagicMock) -> None:
+        """A live audio source is selected again instead of being stopped and started."""
+        player = _player()
+        player.active_source = SOURCE_URI
+        controller = _controller(mock_mass, player)
+        _live_session(controller, "player_1", SOURCE_URI)
+        mock_mass.player_queues.get = MagicMock(return_value=None)
+
+        await controller.on_player_dsp_change("player_1")
+
+        mock_mass.call_later.assert_called_once_with(
+            0, controller._reselect_source_after_dsp_change, "player_1", SOURCE_URI
+        )
+        stop, play = _stop_and_play(controller)
+        stop.assert_not_awaited()
+        play.assert_not_awaited()
+
+    async def test_reselects_the_live_audio_source_of_the_group(self, mock_mass: MagicMock) -> None:
+        """A group member hears the source of its group, so the group selects it again."""
+        group = _player("group")
+        member = _player("member")
+        member.active_group = "group"
+        member.active_source = group.active_source = SOURCE_URI
+        controller = _controller(mock_mass, group, member)
+        _live_session(controller, "group", SOURCE_URI)
+        mock_mass.player_queues.get = MagicMock(return_value=None)
+
+        await controller.on_player_dsp_change("member")
+
+        mock_mass.call_later.assert_called_once_with(
+            0, controller._reselect_source_after_dsp_change, "group", SOURCE_URI
+        )
+
+    async def test_reselect_selects_the_source_again(self, mock_mass: MagicMock) -> None:
+        """The scheduled reselect selects the source that still plays."""
+        controller = _controller(mock_mass, _player())
+        _live_session(controller, "player_1", SOURCE_URI)
+        controller._handle_select_source = AsyncMock()  # type: ignore[method-assign]
+
+        await controller._reselect_source_after_dsp_change("player_1", SOURCE_URI)
+
+        controller._handle_select_source.assert_awaited_once_with("player_1", SOURCE_URI)
+
+    @pytest.mark.parametrize("paused", [False, True])
+    async def test_reselect_skips_a_source_that_ended_or_paused(
+        self, mock_mass: MagicMock, paused: bool
+    ) -> None:
+        """A source that ended or paused while waiting for the lock is not selected again."""
+        controller = _controller(mock_mass, _player())
+        if paused:
+            _live_session(controller, "player_1", SOURCE_URI)
+            controller._source_sessions["player_1"].paused = True
+        controller._handle_select_source = AsyncMock()  # type: ignore[method-assign]
+
+        await controller._reselect_source_after_dsp_change("player_1", SOURCE_URI)
+
+        controller._handle_select_source.assert_not_awaited()
 
     async def test_resumes_the_leader_queue_for_a_synced_player(self, mock_mass: MagicMock) -> None:
         """A synced player's DSP change restarts the queue it renders: its leader's."""
